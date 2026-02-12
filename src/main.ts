@@ -1,4 +1,4 @@
-import { App, Notice, Plugin, TFile } from "obsidian";
+import { App, Notice, Plugin, TFile, debounce } from "obsidian";
 
 import { generateHash } from "./hash";
 import { uploadFile, pullUpdates } from "./api";
@@ -7,6 +7,8 @@ import { SyncSettings, DEFAULT_SETTINGS, SyncSettingTab } from "./settings";
 export default class SimpleSyncPlugin extends Plugin {
 	settings: SyncSettings = DEFAULT_SETTINGS;
 	private syncInProgress = false;
+	private autoSyncInterval: number | null = null;
+	private pendingChanges = new Set<string>();
 
 	async onload() {
 		console.log("\n═══════════════════════════════════════");
@@ -25,30 +27,86 @@ export default class SimpleSyncPlugin extends Plugin {
 		}
 
 		console.log("🌐 Server URL:", this.settings.serverUrl);
+		console.log("⏱️  Auto-sync interval:", this.settings.autoSyncInterval, "seconds");
 		console.log("═══════════════════════════════════════\n");
 
 		this.addSettingTab(new SyncSettingTab(this.app, this));
 
+		// Debounced upload - uploads 2 seconds after last edit
+		const debouncedUpload = debounce(
+			async (file: TFile) => {
+				await this.uploadSingleFile(file);
+				console.log("⚡ Quick-uploaded:", file.path);
+			},
+			2000, // Wait 2 seconds after last edit
+			true
+		);
+
+		// Listen for file modifications
 		this.registerEvent(
 			this.app.vault.on("modify", async (file) => {
 				if (file instanceof TFile && file.extension === "md") {
 					console.log("📝 File modified:", file.path);
-					// Don't auto-upload, let manual sync handle it
+					this.pendingChanges.add(file.path);
+					
+					// Quick upload after 2 seconds of no changes
+					await debouncedUpload(file);
 				}
 			}),
 		);
 
+		// Listen for file creation
+		this.registerEvent(
+			this.app.vault.on("create", async (file) => {
+				if (file instanceof TFile && file.extension === "md") {
+					console.log("➕ File created:", file.path);
+					this.pendingChanges.add(file.path);
+					await this.uploadSingleFile(file);
+				}
+			}),
+		);
+
+		// Listen for file deletion
+		this.registerEvent(
+			this.app.vault.on("delete", async (file) => {
+				if (file instanceof TFile && file.extension === "md") {
+					console.log("🗑️  File deleted:", file.path);
+					// TODO: Implement deletion sync
+				}
+			}),
+		);
+
+		// Start auto-sync background process
+		this.startAutoSync();
+
+		// Manual sync command
 		this.addCommand({
 			id: "sync-vault",
-			name: "Sync Vault",
+			name: "Sync Vault Now",
 			callback: async () => {
 				await this.fullSync();
 			},
 		});
 
-		new Notice(
-			"Sync Loaded - Vault: " + this.settings.vaultId.substring(0, 15),
-		);
+		// Toggle auto-sync command
+		this.addCommand({
+			id: "toggle-auto-sync",
+			name: "Toggle Auto-Sync",
+			callback: async () => {
+				this.settings.autoSyncEnabled = !this.settings.autoSyncEnabled;
+				await this.saveSettings();
+				
+				if (this.settings.autoSyncEnabled) {
+					this.startAutoSync();
+					new Notice("✅ Auto-sync enabled");
+				} else {
+					this.stopAutoSync();
+					new Notice("⏸️ Auto-sync disabled");
+				}
+			},
+		});
+
+		new Notice("Sync Loaded - Auto-sync: " + (this.settings.autoSyncEnabled ? "ON" : "OFF"));
 	}
 
 	generateVaultId(): string {
@@ -67,6 +125,50 @@ export default class SimpleSyncPlugin extends Plugin {
 		await this.saveData(this.settings);
 	}
 
+	startAutoSync() {
+		if (!this.settings.autoSyncEnabled) {
+			console.log("⏸️ Auto-sync is disabled");
+			return;
+		}
+
+		this.stopAutoSync(); // Clear any existing interval
+
+		const intervalMs = this.settings.autoSyncInterval * 1000;
+		
+		console.log(`🔄 Starting auto-sync every ${this.settings.autoSyncInterval}s`);
+
+		this.autoSyncInterval = window.setInterval(async () => {
+			if (!this.syncInProgress) {
+				console.log("\n⏰ Auto-sync triggered");
+				await this.backgroundSync();
+			}
+		}, intervalMs);
+
+		this.registerInterval(this.autoSyncInterval);
+	}
+
+	stopAutoSync() {
+		if (this.autoSyncInterval) {
+			window.clearInterval(this.autoSyncInterval);
+			this.autoSyncInterval = null;
+			console.log("⏹️ Auto-sync stopped");
+		}
+	}
+
+	async backgroundSync() {
+		// Silent sync in background - only pull updates
+		try {
+			await this.pullAll(true); // true = silent mode
+			
+			if (this.pendingChanges.size > 0) {
+				console.log(`📤 Uploading ${this.pendingChanges.size} pending changes...`);
+				this.pendingChanges.clear();
+			}
+		} catch (error) {
+			console.error("Background sync error:", error);
+		}
+	}
+
 	async fullSync() {
 		if (this.syncInProgress) {
 			new Notice("Sync already in progress");
@@ -74,36 +176,27 @@ export default class SimpleSyncPlugin extends Plugin {
 		}
 
 		this.syncInProgress = true;
-
+		
 		console.log("\n╔═══════════════════════════════════════╗");
-		console.log("║       🔄 STARTING FULL SYNC          ║");
+		console.log("║       🔄 MANUAL SYNC STARTED          ║");
 		console.log("╚═══════════════════════════════════════╝");
-		console.log("🆔 Vault ID:", this.settings.vaultId);
-		console.log("🌐 Server:", this.settings.serverUrl);
-
+		
 		new Notice("🔄 Syncing...");
 
 		try {
-			// Step 1: Upload ALL local files
-			console.log("\n┌─────────────────────────────────────┐");
-			console.log("│  STEP 1: Upload Local Files        │");
-			console.log("└─────────────────────────────────────┘");
+			// Upload all local files
+      
+			// Pull updates from server
+			await this.pullAll(false); // false = show notifications
 			await this.uploadAll();
 
-			// Step 2: Pull updates from server
-			console.log("\n┌─────────────────────────────────────┐");
-			console.log("│  STEP 2: Pull Server Updates       │");
-			console.log("└─────────────────────────────────────┘");
-			await this.pullAll();
+			this.pendingChanges.clear();
 
-			console.log("\n✅ Sync completed successfully!\n");
+			console.log("\n✅ Sync completed!\n");
 			new Notice("✅ Sync completed");
 		} catch (error) {
 			console.error("\n❌ Sync error:", error);
-			new Notice(
-				"Sync failed: " +
-					(error instanceof Error ? error.message : String(error)),
-			);
+			new Notice("Sync failed: " + (error instanceof Error ? error.message : String(error)));
 		} finally {
 			this.syncInProgress = false;
 		}
@@ -111,13 +204,11 @@ export default class SimpleSyncPlugin extends Plugin {
 
 	async uploadAll() {
 		const files = this.app.vault.getMarkdownFiles();
-		console.log(`📤 Uploading ${files.length} files...\n`);
+		console.log(`📤 Uploading ${files.length} files...`);
 
 		for (const file of files) {
 			await this.uploadSingleFile(file);
 		}
-
-		console.log(`\n✅ Uploaded ${files.length} files`);
 	}
 
 	async uploadSingleFile(file: TFile) {
@@ -125,18 +216,12 @@ export default class SimpleSyncPlugin extends Plugin {
 		const hash = generateHash(content);
 		const timestamp = file.stat.mtime;
 
-		console.log(`  ⬆️  ${file.path}`);
-		console.log(`      Hash: ${hash.substring(0, 15)}...`);
-		console.log(`      Size: ${content.length} chars`);
-
 		await uploadFile(this.settings, file.path, hash, content, timestamp);
 	}
 
-	async pullAll() {
+	async pullAll(silent = false) {
 		const files = this.app.vault.getMarkdownFiles();
 		const localFiles = [];
-
-		console.log(`📋 Building local file list (${files.length} files)...\n`);
 
 		// Build list of local files with hashes
 		for (const file of files) {
@@ -149,63 +234,54 @@ export default class SimpleSyncPlugin extends Plugin {
 				hash,
 				timestamp,
 			});
-
-			console.log(
-				`  📄 ${file.path} (hash: ${hash.substring(0, 15)}...)`,
-			);
 		}
 
-		console.log(`\n📥 Requesting updates from server...`);
-		console.log(`   Vault ID: ${this.settings.vaultId}`);
-		console.log(`   Sending info about ${localFiles.length} local files\n`);
+		if (!silent) {
+			console.log(`📥 Pulling updates...`);
+		}
 
 		// Get updates from server
 		const data = await pullUpdates(this.settings, localFiles);
 
-		console.log(
-			`\n📊 Server response: ${data.updates.length} updates available`,
-		);
-
 		if (data.updates.length === 0) {
-			console.log("✅ Already up to date!");
-			new Notice("Already up to date");
+			if (!silent) {
+				console.log("✅ Already up to date");
+			}
 			return;
 		}
 
+		console.log(`📊 Received ${data.updates.length} updates`);
+
 		// Apply updates
 		for (const update of data.updates) {
-			console.log(`\n  Processing: ${update.filename}`);
-
-			const existing = this.app.vault.getAbstractFileByPath(
-				update.filename,
-			);
+			const existing = this.app.vault.getAbstractFileByPath(update.filename);
 
 			if (existing instanceof TFile) {
-				// File exists locally - check if update needed
 				const currentContent = await this.app.vault.read(existing);
 				const currentHash = generateHash(currentContent);
 				const newHash = generateHash(update.content);
 
-				console.log(
-					`    Current hash: ${currentHash.substring(0, 15)}...`,
-				);
-				console.log(`    New hash:     ${newHash.substring(0, 15)}...`);
-
 				if (currentHash !== newHash) {
 					await this.app.vault.modify(existing, update.content);
-					console.log(`    ✅ UPDATED`);
-					new Notice("✏️ Updated: " + update.filename);
-				} else {
-					console.log(`    ⏭️  SKIPPED (same content)`);
+					console.log(`✏️  Updated: ${update.filename}`);
+					
+					if (!silent) {
+						new Notice("✏️ " + update.filename);
+					}
 				}
 			} else {
-				// File doesn't exist locally - create it
 				await this.app.vault.create(update.filename, update.content);
-				console.log(`    ✅ CREATED`);
-				new Notice("➕ Created: " + update.filename);
+				console.log(`➕ Created: ${update.filename}`);
+				
+				if (!silent) {
+					new Notice("➕ " + update.filename);
+				}
 			}
 		}
+	}
 
-		console.log(`\n✅ Applied ${data.updates.length} updates`);
+	onunload() {
+		this.stopAutoSync();
+		console.log("🔌 Sync plugin unloaded");
 	}
 }
